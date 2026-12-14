@@ -38,6 +38,12 @@ jobs:
         working-directory: packages/pi-plugin
         run: pnpm test
 
+      # 真 pi 进程 + 脚本化 mock 模型：钉住 RPC 会话里的真实接线（sleep ban、到点触发、liveness、过期补发、wait）。
+      # 只走 loopback，不需要真模型与外网。
+      - name: E2e tests (real pi session, scripted model)
+        working-directory: packages/pi-plugin
+        run: pnpm run test:e2e
+
       # 发布链路的判据（tag 对账、字节幂等、打包后入口/README 检查）。
       # 不需要网络：假 registry 起在进程内。
       - name: Release script tests

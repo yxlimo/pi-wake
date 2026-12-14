@@ -266,3 +266,18 @@ Humans can list the same thing with the `/wake` command.
   with a `when` gate for time to pass). `sleep` inside your own `wait`/`when` script is fine — those run
   as child processes, and there the command's exit is the clock. The ban is not registered in background
   subagents, which have no `wake_up` tool to be pointed at.
+
+## Tests
+
+Two offline suites, in `packages/pi-plugin/test/`:
+
+- **`pnpm test`** (`extension.test.mjs`, 43 cases) drives the extension through
+  a fake pi API with real timers: parsing, persistence, pause/resume cadence,
+  the sleep-ban scanner, liveness provider semantics. Needs no model and no
+  network.
+- **`pnpm run test:e2e`** (`e2e.test.ts`) drives a real pi RPC session against
+  a scripted mock LLM (`mock-llm.ts`): the five behaviours only a live session
+  can prove — the sleep refusal reaching the model, an idle wake-up opening a
+  new turn, the liveness registration a host reads, overdue replay after the
+  process is killed and the session reopened, and a `wait` wake-up firing on
+  its command's exit. Loopback only; no real model, no network.
