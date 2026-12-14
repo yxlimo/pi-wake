@@ -1,6 +1,6 @@
 {
   "name": "@yxlimo/pi-wake",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Let the assistant wake itself up at a chosen time, or when a command it started exits",
   "type": "module",
   "license": "MIT",
