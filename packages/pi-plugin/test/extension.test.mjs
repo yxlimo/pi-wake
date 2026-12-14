@@ -847,6 +847,160 @@ console.log("pi-wake");
 
 	await run(tools.wake_up, { action: "cancel", all: true });
 	console.log("  ok   暂停期间解析的 when 只被 paused 丢弃，不会补发唤醒");
+
+// 41. A bash call that runs `sleep` is blocked and pointed at wake_up.
+{
+	const { handlers } = await boot();
+	const toolCall = handlers.tool_call ?? [];
+	assert.equal(toolCall.length, 1, "exactly one tool_call handler is registered");
+	const bash = (command) => toolCall[0]({ toolName: "bash", input: { command } });
+
+	for (const command of [
+		"sleep 5",
+		"sleep 30 && cat /tmp/build.log",
+		"cat /tmp/build.log; sleep 2",
+		"while true; do sleep 2; done",
+		"timeout 10 sleep 3",
+		"timeout --signal=KILL 10s sleep 3",
+		"(sleep 1)",
+		"if true; then sleep 1; fi",
+	]) {
+		const blocked = await bash(command);
+		assert.equal(blocked?.block, true, `blocked: ${command}`);
+		assert.match(blocked.reason, /wake_up/, "the reason names the tool that replaces sleep");
+		assert.match(blocked.reason, /wait/, "the reason names the wait form for waiting on a command");
+		assert.match(blocked.reason, /after/, "the reason names the after form for waiting out time");
+	}
+
+	for (const command of [
+		'echo "sleep 5"',
+		"echo 'sleep 5'",
+		"./sleep.sh",
+		"/usr/bin/sleepy 5",
+		"mysleep 5",
+		"printf '%s' sleep",
+		"# sleep 5 later\nls",
+		"ls # sleep 5\npwd",
+	]) {
+		const allowed = await bash(command);
+		assert.notEqual(allowed?.block, true, `not blocked: ${command}`);
+	}
+
+	// Only bash is judged: a `wait` script that itself contains sleep is the
+	// child's business, not this handler's.
+	for (const toolName of ["wake_up", "codemode", "read"]) {
+		const other = await toolCall[0]({ toolName, input: { command: "sleep 5" } });
+		assert.notEqual(other?.block, true, `${toolName} calls are never judged`);
+	}
+
+	console.log("  ok   bash 里的 sleep 命令位被拦并指向 wake_up，字面量/路径/注释不拦，非 bash 工具不判");
+}
+
+// 42. A background child registers no sleep ban: it has no wake_up to be pointed at.
+{
+	const previous = process.env.PI_SUBAGENT_CHILD;
+	process.env.PI_SUBAGENT_CHILD = "1";
+	try {
+		const { handlers } = await boot();
+		assert.equal((handlers.tool_call ?? []).length, 0, "a child process registers no tool_call handler");
+	} finally {
+		if (previous === undefined) delete process.env.PI_SUBAGENT_CHILD;
+		else process.env.PI_SUBAGENT_CHILD = previous;
+	}
+	const { handlers } = await boot();
+	assert.equal((handlers.tool_call ?? []).length, 1, "the main session does register the sleep ban");
+	console.log("  ok   子代理进程不注册 sleep ban（它没有 wake_up 工具可指），主会话注册");
+}
+
+// 43. The host liveness provider keeps an idle-evicting host from stranding a pending wake-up.
+{
+	const LIVENESS_KEY = Symbol.for("@agegr/pi-web/session-liveness/v1");
+	const savedRegistry = globalThis[LIVENESS_KEY];
+	const registryOf = () => globalThis[LIVENESS_KEY];
+	const bootWithSession = async (sessionId) => {
+		const api = createApi();
+		const { default: activate } = await import("../src/index.ts");
+		activate(api.pi);
+		const notes = [];
+		const ctx = {
+			cwd: process.cwd(),
+			isIdle: () => true,
+			ui: { notify: (message, level) => notes.push({ message, level }) },
+			sessionManager: {
+				getEntries: () => [],
+				getSessionId: () => sessionId,
+				getSessionFile: () => `/tmp/${sessionId}.jsonl`,
+			},
+		};
+		for (const handler of api.handlers.session_start ?? []) await handler({ type: "session_start" }, ctx);
+		return { ...api, ctx };
+	};
+	const shutdown = async (api, ctx) => {
+		for (const handler of api.handlers.session_shutdown ?? []) await handler({ type: "session_shutdown" }, ctx);
+	};
+
+	// A pending wake-up makes the session active for the host; firing or
+	// cancelling the last one releases it. isActive reads live state, and a
+	// host that asks with the session file gets the same answer.
+	{
+		delete globalThis[LIVENESS_KEY];
+		const api = await bootWithSession("alive-1");
+		const registry = registryOf();
+		assert.ok(registry, "a registry is installed when the host provides none");
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-1" }), false, "no wake-ups yet: not active");
+		await run(api.tools.wake_up, { action: "schedule", after: "90m", prompt: "check CI" });
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-1" }), true, "a pending wake-up keeps the session active");
+		assert.equal(
+			registry.hasActiveProvider({ sessionFile: "/tmp/alive-1.jsonl" }),
+			true,
+			"the host may also ask by session file",
+		);
+		assert.equal(registry.hasActiveProvider({ sessionId: "other-session" }), false, "another session is not kept alive");
+		await run(api.tools.wake_up, { action: "cancel", all: true });
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-1" }), false, "cancelling the last wake-up releases the session");
+		await shutdown(api, api.ctx);
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-1" }), false, "nothing answers after shutdown");
+		console.log("  ok   pending 唤醒让宿主判定会话活跃，取消/触发后释放，按 sessionFile 查询同样有效");
+	}
+
+	// A paused wake-up never fires, so it must not pin the process; resuming does.
+	{
+		const api = await bootWithSession("alive-2");
+		const registry = registryOf();
+		const scheduled = await run(api.tools.wake_up, { action: "schedule", after: "90m", prompt: "check CI" });
+		const id = scheduled.details.id;
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-2" }), true);
+		await run(api.tools.wake_up, { action: "pause", id });
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-2" }), false, "a paused wake-up does not pin the process");
+		await run(api.tools.wake_up, { action: "resume", id });
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-2" }), true, "resuming re-arms the pin");
+		await shutdown(api, api.ctx);
+		console.log("  ok   暂停的唤醒不保活进程，恢复后重新保活");
+	}
+
+	// A fired one-shot releases too: the timer path removes it from pending.
+	{
+		const api = await bootWithSession("alive-3");
+		const registry = registryOf();
+		await run(api.tools.wake_up, { action: "schedule", after: "40ms", prompt: "quick" });
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-3" }), true);
+		await sleep(120);
+		assert.equal(registry.hasActiveProvider({ sessionId: "alive-3" }), false, "a fired wake-up no longer pins the process");
+		await shutdown(api, api.ctx);
+		console.log("  ok   已触发的唤醒不再保活进程");
+	}
+
+	// No session id, no registration: ephemeral sessions and odd hosts are untouched.
+	{
+		const api = await bootWithSession("");
+		assert.equal(registryOf().hasActiveProvider({ sessionId: "" }), false, "an empty session id registers nothing");
+		await shutdown(api, api.ctx);
+		console.log("  ok   无 session id 时不注册，不打扰临时会话");
+	}
+
+	if (savedRegistry === undefined) delete globalThis[LIVENESS_KEY];
+	else globalThis[LIVENESS_KEY] = savedRegistry;
+}
 }
 // 宿主提供的包必须写在 peerDependencies（范围 "*"），不能进 dependencies。
 //

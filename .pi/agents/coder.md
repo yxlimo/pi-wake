@@ -25,7 +25,6 @@ extend:
       deny: 8
       writeDeny: 4
     bash:
-      writable: true
       network: false
       allow:
         # read-side inspection: produces no writes

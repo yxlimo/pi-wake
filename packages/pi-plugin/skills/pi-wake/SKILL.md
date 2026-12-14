@@ -233,7 +233,11 @@ Humans can list the same thing with the `/wake` command.
 
 - **pi must be running.** The timer lives in the pi process; closing pi drops
   pending wake-ups. In `-p`/print mode pi exits when the turn ends, so a wake-up
-  there never fires.
+  there never fires. A host that evicts idle processes is the exception: pi-wake
+  registers with the shared session-liveness registry (`Symbol.for('@agegr/pi-web/session-liveness/v1')`)
+  while any unpaused wake-up is pending, so the host keeps this process alive until
+  it fires. A paused wake-up does not pin the process — it never fires anyway.
+  Hosts without the registry see no such behaviour.
 - **Reopening a session restores pending wake-ups**, because the schedule is in
   the session file. One that came due while pi was closed fires on reopen, and
   the message says how late it is.
@@ -256,3 +260,9 @@ Humans can list the same thing with the `/wake` command.
   extension with `PI_SUBAGENT_CHILD=1` and get no `wake_up`.
 - **A wake-up is not a background job.** It only fires while pi is running at
   that time.
+- **`sleep` in a bash call is refused.** A `sleep` holding your turn open is the polling habit this
+  extension replaces, so a bash `tool_call` that runs `sleep` as a command is blocked with a reason
+  naming the wake_up form for what you are waiting on (`wait` for a command to finish, `after`/`every`
+  with a `when` gate for time to pass). `sleep` inside your own `wait`/`when` script is fine — those run
+  as child processes, and there the command's exit is the clock. The ban is not registered in background
+  subagents, which have no `wake_up` tool to be pointed at.

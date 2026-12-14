@@ -214,6 +214,91 @@ type WakeEntry = {
 	cancelledAt?: number;
 };
 
+/**
+ * Would this bash command run `sleep` as a command?
+ *
+ * `sleep` in a bash call means the model is polling by holding its turn open —
+ * exactly what wake_up exists for — so the extension blocks it and points at
+ * the wake-up instead. Matching a bare substring would also fire on
+ * `echo "sleep 5"`, `./sleep.sh` and `mysleep`, so this scans instead: one
+ * left-to-right pass tracking quotes, escapes and comments, and reads the
+ * first word of each command position (start of line, after `&&`/`;`/`|`/`&`,
+ * in a subshell, after `do`/`then`, and after `timeout`'s options and
+ * duration). A word with a path separator in it (`./sleep.sh`, `/bin/sleep`)
+ * is never the bare `sleep` command and never matches. What it cannot see:
+ * a command built by expansion (`$SLEEP 5`, `eval sleep`, `sudo sleep`) —
+ * those are left to run rather than guessed at.
+ */
+function runsSleep(command: string): boolean {
+	const isSpace = (ch: string) => ch === " " || ch === "\t" || ch === "\n" || ch === "\r";
+	const isWordEnd = (ch: string) => isSpace(ch) || ";|&()<>".includes(ch);
+	let quote: string | undefined;
+	let atCommandStart = true;
+	let expectWrappedCommand = false;
+	let index = 0;
+	const wordAt = (start: number): string => {
+		let end = start;
+		while (end < command.length && !isWordEnd(command[end])) end += 1;
+		return command.slice(start, end);
+	};
+	while (index < command.length) {
+		const ch = command[index];
+		if (quote) {
+			if (ch === "\\" && quote === '"') index += 1;
+			else if (ch === quote) quote = undefined;
+			index += 1;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			atCommandStart = false;
+			index += 1;
+			continue;
+		}
+		if (ch === "\\") {
+			index += 2;
+			continue;
+		}
+		if (ch === "#" && (index === 0 || isSpace(command[index - 1]))) {
+			// Comment to end of line: nothing after it on this line is a command.
+			while (index < command.length && command[index] !== "\n") index += 1;
+			continue;
+		}
+		if (";|&()\n".includes(ch)) {
+			atCommandStart = true;
+			expectWrappedCommand = false;
+			index += 1;
+			continue;
+		}
+		if (isSpace(ch)) {
+			index += 1;
+			continue;
+		}
+		if (atCommandStart || expectWrappedCommand) {
+			const word = wordAt(index);
+			if (word === "sleep") return true;
+			index += word.length;
+			if (atCommandStart && word === "timeout") expectWrappedCommand = true;
+			else if (atCommandStart && ["do", "then", "else"].includes(word)) {
+				// `do sleep 1` / `then sleep 1`: the next word is a command word too.
+			} else {
+				atCommandStart = false;
+				if (expectWrappedCommand && !word.startsWith("-") && !/^\d/.test(word)) expectWrappedCommand = false;
+			}
+			continue;
+		}
+		index += 1;
+	}
+	return false;
+}
+
+/** Why a `sleep` bash call is refused; names the wake_up form for each waiting shape. */
+const SLEEP_BLOCK_REASON =
+	"`sleep` in a bash call holds this turn open polling for time to pass — that is what wake_up replaces. " +
+	"End the turn and let pi wake you: `wake_up({action:\"schedule\", wait:\"<command>\"})` if you are waiting for a command to finish, " +
+	"or `wake_up({action:\"schedule\", after:\"90m\"})` / `every:\"5m\"` with a `when` gate if you are waiting for time to pass. " +
+	"Inside a `wait`/`when` script of your own, `sleep` stays available for pacing your own poll loop — there, the command's exit is the clock.";
+
 /** One remembered firing, shown under the pending wake-ups in `list`. */
 type FireRecord = {
 	id: string;
@@ -239,6 +324,8 @@ export default function (pi: ExtensionAPI) {
 	let sessionCtx: ExtensionContext | undefined;
 	/** Monotonic suffix for new ids, restored from the session so ids stay unique. */
 	let counter = 0;
+	/** Release function from the host liveness registration, while this session is live. */
+	let releaseLiveness: (() => void) | undefined;
 
 	/* ------------------------------------------------------------------ timing */
 
@@ -740,6 +827,99 @@ export default function (pi: ExtensionAPI) {
 	pi.on("resources_discover", async () => ({ skillPaths: SKILL_DIRS }));
 
 	/* ------------------------------------------------------------------- restore */
+	/* ----------------------------------------------------------- host liveness */
+
+	/**
+	 * Tell an idle-evicting host (Orca) that this session still owes a wake-up.
+	 *
+	 * Orca's idle sweep stops an idle pi process after ~30 quiet minutes; a
+	 * pending wake-up's timer lives in that process, so eviction silently
+	 * drops it until the session is reopened (where it fires, marked late).
+	 * Orca answers this by asking resident extensions, through a shared
+	 * registry keyed `Symbol.for('@agegr/pi-web/session-liveness/v1')`, whether
+	 * the session still has live work before evicting. Registering
+	 * `isActive: () => pending().some(w => !w.paused)` makes the host keep the
+	 * process while any unpaused wake-up is armed; a paused wake-up never
+	 * fires, so it does not pin the process. When no such registry exists
+	 * (non-Orca hosts), one is installed in the same shape so registration
+	 * order does not matter — it is simply never read. Any failure here must
+	 * never break scheduling: the worst case is the pre-existing behaviour.
+	 */
+	function registerHostLiveness(ctx: ExtensionContext): void {
+		try {
+			releaseLiveness?.();
+			releaseLiveness = undefined;
+			const manager = ctx.sessionManager;
+			const sessionId = typeof manager.getSessionId === "function" ? manager.getSessionId() : undefined;
+			if (!sessionId) return;
+			const key = Symbol.for("@agegr/pi-web/session-liveness/v1");
+			const bag = globalThis as unknown as Record<symbol, unknown>;
+			let registry = bag[key] as
+				| {
+						version: number;
+						register(provider: object): () => void;
+						hasActiveProvider(session: { sessionId?: string; sessionFile?: string }): boolean;
+				  }
+				| undefined;
+			if (
+				!registry ||
+				registry.version !== 1 ||
+				typeof registry.register !== "function" ||
+				typeof registry.hasActiveProvider !== "function"
+			) {
+				const providers = new Map<symbol, { sessionId: string; sessionFile?: string; isActive(): unknown }>();
+				registry = {
+					version: 1,
+					register(provider) {
+						const p = provider as { name?: unknown; sessionId?: unknown; sessionFile?: unknown; isActive?: unknown };
+						const text = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+						if (!p || typeof p !== "object" || !text(p.name) || !text(p.sessionId) || (p.sessionFile !== undefined && !text(p.sessionFile)) || typeof p.isActive !== "function") {
+							throw new Error("Session liveness provider is invalid");
+						}
+						const slot = Symbol(String(p.name));
+						providers.set(slot, p as { sessionId: string; sessionFile?: string; isActive(): unknown });
+						let released = false;
+						return () => {
+							if (released) return;
+							released = true;
+							providers.delete(slot);
+						};
+					},
+					hasActiveProvider(session) {
+						const ids = new Set([session.sessionId, session.sessionFile].filter(Boolean));
+						for (const provider of providers.values()) {
+							if (!ids.has(provider.sessionId) && !(provider.sessionFile && ids.has(provider.sessionFile))) continue;
+							try {
+								if (provider.isActive() !== false) return true;
+							} catch {
+								return true;
+							}
+						}
+						return false;
+					},
+				};
+				bag[key] = registry;
+			}
+			releaseLiveness = registry.register({
+				name: "pi-wake",
+				sessionId,
+				sessionFile: typeof manager.getSessionFile === "function" ? manager.getSessionFile() ?? undefined : undefined,
+				isActive: () => pending().some((wake) => !wake.paused),
+			});
+		} catch {
+			releaseLiveness = undefined;
+		}
+	}
+
+	function releaseHostLiveness(): void {
+		try {
+			releaseLiveness?.();
+		} catch {
+			// Releasing must never fail shutdown.
+		}
+		releaseLiveness = undefined;
+	}
+
 
 	const latest = new Map<string, WakeEntry>();
 	pi.on("session_start", async (_event, ctx) => {
@@ -785,9 +965,11 @@ export default function (pi: ExtensionAPI) {
 			if (wake.wait) startWait(wake);
 			else arm(wake);
 		}
+		registerHostLiveness(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
+		releaseHostLiveness();
 		for (const wake of wakes.values()) {
 			if (wake.timer) clearTimeout(wake.timer);
 			killWaitChild(wake);
@@ -802,6 +984,20 @@ export default function (pi: ExtensionAPI) {
 	// processes with PI_SUBAGENT_CHILD=1). A subagent must not schedule wakes:
 	// the wake would start a turn in a child that is already ending.
 	if (process.env.PI_SUBAGENT_CHILD === "1") return;
+
+	// A bash call that runs `sleep` is the model holding its turn open waiting
+	// for time to pass — the habit wake_up exists to replace. Block it here and
+	// name the wake_up form for the shape it is waiting on; `sleep` inside a
+	// `wait`/`when` script the model wrote for wake_up is untouched, because
+	// those run as child processes, never through this handler. Background
+	// children never register this: they have no wake_up tool to be pointed at,
+	// so banning their pacing sleep would strand them with no way to wait.
+	pi.on("tool_call", (event) => {
+		if (event.toolName !== "bash") return;
+		const command = (event.input as { command?: unknown } | undefined)?.command;
+		if (typeof command !== "string" || !runsSleep(command)) return;
+		return { block: true, reason: SLEEP_BLOCK_REASON };
+	});
 
 	pi.registerTool({
 		name: "wake_up",
